@@ -13,9 +13,17 @@ logged into chatgpt.com. One tab at a time, so this runs strictly sequentially.
 Usage:
   python _manual/make_covers_chatgpt.py 0035 0036 ...     # prefixes to generate
   python _manual/make_covers_chatgpt.py --all             # every queue item missing a jpg
+  python _manual/make_covers_chatgpt.py --all --loop      # keep going across image limits
+  python _manual/make_covers_chatgpt.py --all --loop --cooldown-hours 12
+
+The ChatGPT Free plan allows about five images per 24 hours. With --loop, hitting the limit
+(or a failed image) ends the wave, the script waits out the cooldown and then resumes
+with whatever is still missing. Finished covers are never regenerated. Exit code is 0
+only when every requested cover exists.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import io
 import json
@@ -78,6 +86,10 @@ JS_CLICK_SEND = r"""(() => {
   return 'sent';
 })()"""
 
+# Signed-out visitors get a chat box too, so look for the log-in button, not the composer.
+JS_SIGNED_OUT = r"""(() => location.host !== 'chatgpt.com' ||
+  [...document.querySelectorAll('button, a')].some(b => /^log in$/i.test(b.innerText.trim())))()"""
+
 # A generated image is a large <img> served from oaiusercontent; avatars and icons are small.
 JS_FIND_IMAGE = r"""(() => {
   const imgs = [...document.querySelectorAll('img')].filter(i =>
@@ -113,6 +125,29 @@ def send_prompt(prompt: str) -> None:
         raise RuntimeError(f"could not send the prompt: {out}")
 
 
+# Only text after the last "ChatGPT said:" heading is searched, so our own prompt can never
+# match. (The data-message-author-role attribute used for this was gone by 2026-12.)
+# Seen on Free, 2026-12-03: "There's not enough usage available on your plan to create
+# images right now, but more will be available tomorrow after 1:12 AM."
+JS_LIMIT = r"""(() => {
+  const body = (document.querySelector('main') || document.body).innerText;
+  const at = body.lastIndexOf('ChatGPT said:');
+  const reply = at < 0 ? '' : body.slice(at + 13);
+  const alerts = [...document.querySelectorAll('[role="alert"]')].map(a => a.innerText).join(' ');
+  const text = (reply + ' ' + alerts).replace(/\s+/g, ' ').trim();
+  const hit = /not enough usage|(image|creat|generat|plan)[^.]{0,80}limit|limit[^.]{0,80}(image|creat|generat|reset)|too many requests/i;
+  return hit.test(text) ? text.slice(0, 300) : '';
+})()"""
+
+
+class ImageLimit(Exception):
+    """ChatGPT refused because the plan's image allowance is used up."""
+
+
+class NotLoggedIn(Exception):
+    """The browser is signed out of ChatGPT, so image generation is unavailable."""
+
+
 def wait_for_image(timeout_s: int = 720, poll: int = 15) -> str:
     """Generation runs 4 to 8 minutes for these prompts, and the <img> only appears when
     it is done, so poll patiently rather than declaring failure at five minutes."""
@@ -125,6 +160,9 @@ def wait_for_image(timeout_s: int = 720, poll: int = 15) -> str:
             # let the full-resolution swap settle, then re-read
             time.sleep(6)
             return ev(JS_FIND_IMAGE) or src
+        limit = ev(JS_LIMIT)
+        if limit:
+            raise ImageLimit(limit)
     return ""
 
 
@@ -151,11 +189,13 @@ def to_jpg(data: bytes, dest: Path) -> int:
 def new_chat() -> None:
     cmd("navigate", {"url": "https://chatgpt.com/", "newTab": False, "group_title": "Cover gen"})
     time.sleep(7)
+    if ev(JS_SIGNED_OUT):
+        raise NotLoggedIn("sign in to chatgpt.com in the Kimi browser")
 
 
-def main() -> None:
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    do_all = "--all" in sys.argv
+def pending(args: list[str]) -> list[Path]:
+    """Items that still need a cover, in publish order. Re-read before every wave because
+    the daily job may have moved an item to published/ during a cooldown."""
     items = []
     pool = sorted(QUEUE.glob("*.json"))
     if args:  # explicit prefixes may also name already-published items
@@ -167,28 +207,41 @@ def main() -> None:
         if (ASSETS / f"{f.stem}.jpg").exists():
             continue  # already has a ChatGPT cover
         items.append(f)
-    if not items:
-        print("nothing to generate")
-        return
+    return items
 
+
+def run_wave(items: list[Path]) -> str:
+    """Generate until done or stopped. Returns "done", "limit", "signed_out" or "failed"."""
     fails = 0
+    skipped = 0
     for f in items:
         item = json.loads(f.read_text(encoding="utf-8"))
         subject = (item.get("image_prompt") or "").strip()
         if not subject:
             print(f"SKIP {f.stem}: no image_prompt")
+            skipped += 1
             continue
         prompt = (f"Create a 16:9 article cover illustration. Subject: {subject} {STYLE}")
         print(f"{f.stem}: sending prompt")
-        new_chat()
-        send_prompt(prompt)
-        url = wait_for_image()
+        try:
+            new_chat()
+            send_prompt(prompt)
+            url = wait_for_image()
+        except NotLoggedIn as e:
+            print(f"  STOP {f.stem}: {e}")
+            return "signed_out"
+        except ImageLimit as e:
+            print(f"  LIMIT {f.stem}: {e}")
+            return "limit"
+        except (RuntimeError, OSError) as e:
+            print(f"  ERROR {f.stem}: {e}")
+            url = ""
         if not url:
             fails += 1
             print(f"  FAILED {f.stem}: no image appeared")
             if fails >= 2:
                 print("  stopping: 2 failures in a row (likely the ChatGPT image cap)")
-                break
+                return "limit"
             continue
         fails = 0
         data = pull_bytes(url)
@@ -197,7 +250,40 @@ def main() -> None:
         item["image_url"] = RAW + dest.name
         f.write_text(json.dumps(item, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"  wrote {dest.name} ({size // 1024} KB)")
+    return "failed" if (fails or skipped) else "done"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Generate article covers through ChatGPT.")
+    ap.add_argument("prefixes", nargs="*", help="queue prefixes, e.g. 0105 0106")
+    ap.add_argument("--all", action="store_true", help="every queue item missing a jpg")
+    ap.add_argument("--loop", action="store_true", help="wait out image limits and resume")
+    ap.add_argument("--cooldown-hours", type=float, default=24.0)
+    ap.add_argument("--max-waves", type=int, default=20, help="stop looping after this many")
+    opt = ap.parse_args()
+    if not opt.prefixes and not opt.all:
+        ap.error("name prefixes or pass --all")
+    sys.stdout.reconfigure(line_buffering=True)
+
+    for wave in range(1, (opt.max_waves if opt.loop else 1) + 1):
+        items = pending(opt.prefixes)
+        if not items:
+            print("nothing to generate")
+            return 0
+        print(f"wave {wave}: {len(items)} cover(s) to make")
+        status = run_wave(items)
+        left = len(pending(opt.prefixes))
+        print(f"wave {wave} ended: {status}, {left} left")
+        if not left:
+            return 0
+        # Waiting cannot fix a signed-out browser, so hand back to the user at once.
+        if status == "signed_out" or not opt.loop or wave == opt.max_waves:
+            return 1
+        resume = time.strftime("%a %H:%M", time.localtime(time.time() + opt.cooldown_hours * 3600))
+        print(f"cooling down {opt.cooldown_hours:g}h, resuming about {resume}")
+        time.sleep(opt.cooldown_hours * 3600)
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
