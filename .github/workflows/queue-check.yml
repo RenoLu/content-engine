@@ -1,0 +1,29 @@
+name: Queue cover check
+
+# Fails a push that commits a queue item without a usable cover. The daily
+# publish job holds on such an item, which stalled posts 2026-11-15 to 11-24.
+# Stdlib only, no model and no secrets.
+
+on:
+  push:
+    paths:
+      - "_manual/queue/**"
+      - "assets/posts/**"
+      - "_manual/queue_health.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  covers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Every queued item has a committed cover
+        run: python _manual/queue_health.py

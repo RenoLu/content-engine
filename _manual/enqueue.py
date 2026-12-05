@@ -35,3 +35,15 @@ item = {
 out = QUEUE / f"{seq:04d}-{name}.json"
 out.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
 print(f"queued {out.name} ({repo['full_name']})")
+
+# The daily publish holds on any item without a committed cover, so say so now,
+# before the item is committed. The queue-check workflow also blocks the push.
+import sys  # noqa: E402
+
+sys.path.insert(0, str(HERE))
+from queue_health import cover_fix_command, missing_covers  # noqa: E402
+
+_missing = missing_covers(QUEUE)
+if _missing:
+    print(f"\nNOT READY TO COMMIT: {len(_missing)} queued item(s) have no cover.")
+    print(f"Run: {cover_fix_command(_missing)}")

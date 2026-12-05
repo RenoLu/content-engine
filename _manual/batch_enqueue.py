@@ -80,3 +80,16 @@ for d in sorted(p for p in BATCH.glob("*") if p.is_dir()):
           f"summary {q.stats['summary_chars']} chars)")
 
 print(f"\nenqueued {len(enqueued)}, failed {len(failed)}")
+
+# The daily publish holds on any item without a committed cover, so say so now,
+# before the batch is committed. The queue-check workflow also blocks the push.
+import sys  # noqa: E402
+
+sys.path.insert(0, str(HERE))
+from queue_health import cover_fix_command, missing_covers  # noqa: E402
+
+_missing = missing_covers(QUEUE)
+if _missing:
+    print(f"\nNOT READY TO COMMIT: {len(_missing)} queued item(s) have no cover.")
+    print(f"Run: {cover_fix_command(_missing)}")
+    print("(Re-inject image_prompt first if the items lack one: _manual/inject_image_prompts.py)")
