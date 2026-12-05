@@ -1,24 +1,25 @@
 <#
-  codex_run.ps1 — daily Codex-driven trigger for the LinkedIn page poster.
+  codex_run.ps1 - daily agent-driven trigger for the LinkedIn page poster.
   Invoked by the Windows Scheduled Task "AgentPalisade-LinkedIn-Daily". Runs
-  `codex exec` headless; Codex follows AGENTS.md (runs post_next.ps1, verifies the
-  log, reports one line). The deterministic script does the real posting.
+  Claude Code headless (`claude -p`); the agent follows AGENTS.md (runs
+  post_next.ps1, verifies the log, reports one line). The deterministic script
+  does the real posting. The file keeps its old name so the scheduled task does
+  not need to change; it ran `codex exec` until 2026-12-04, when the Codex login
+  expired and the company-page post failed.
 
   Manual test:  powershell -ExecutionPolicy Bypass -File codex_run.ps1
 #>
 $ErrorActionPreference = "Continue"
 $Dir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Log  = Join-Path $Dir "codex_run_log.txt"     # our own markers, never shared
-$Out  = Join-Path $Dir "codex_stdout.txt"      # codex transcript
-$Err  = Join-Path $Dir "codex_stderr.txt"      # codex chatter + warnings
-$Last = Join-Path $Dir "codex_last_message.txt"
+$Out  = Join-Path $Dir "agent_stdout.txt"      # agent final messages, appended per run
+$Err  = Join-Path $Dir "agent_stderr.txt"      # agent chatter + warnings
+$Last = Join-Path $Dir "agent_last_message.txt"
 
 $prompt = "Publish the next queued LinkedIn article to the Agent Palisade company page. Follow AGENTS.md in this directory exactly."
 
-# codex's `notify` hook (see ~/.codex/config.toml) outlives the run and inherits
-# the redirected handles, so a file cmd wrote to can still be locked afterwards.
-# Our log is a separate file for that reason; retry anyway so a stray lock can
-# never take down the run itself.
+# Our log is kept separate from the agent's redirected output files, and writes
+# retry, so a stray lock on one of them can never take down the run itself.
 function Write-Log($msg) {
   foreach ($i in 1..5) {
     try { Add-Content -Path $Log -Value $msg -Encoding utf8 -ErrorAction Stop; return }
@@ -38,19 +39,9 @@ if (Test-Path $Py) {
   foreach ($line in $topup) { Write-Log ("topup: {0}" -f $line) }
 }
 
-Write-Log ("`n==== {0} : codex exec start ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
+Write-Log ("`n==== {0} : claude -p start ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
 
-# --dangerously-bypass : unattended; no approval prompts (externally trusted machine)
-# -C $Dir              : working root so AGENTS.md + the scripts resolve
-#
-# Two workarounds were dropped here on 2026-07-18 after upgrading the CLI from
-# 0.133.0 to 0.144.6, both of which had outlived their reason:
-#   -m gpt-5.5        : pinned only because gpt-5.6-sol (the default) errored on
-#                       0.133.0. It works now, so run the default.
-#   -c mcp_servers={} : claimed to skip MCP servers, but never did. Config tables
-#                       merge rather than replace, so the servers loaded anyway.
-
-# Count what is actually posted before and after. Codex exits 0 whenever it
+# Count what is actually posted before and after. The agent exits 0 whenever it
 # successfully REPORTS an outcome, including "skipped: bridge down", so its exit
 # code says nothing about whether an article went out. On 07-16 and 07-17 the
 # bridge was down and the task still recorded a clean success. Check the state
@@ -70,19 +61,29 @@ function Get-QueuedCount {
 }
 $before = Get-PostedCount
 
-# Run through cmd so PowerShell never touches the child's streams.
+# Run through cmd so PowerShell never touches the child's streams: npm shims
+# turn node's stderr into red NativeCommandError records, and <NUL closes stdin
+# so the CLI never waits on a tty. $LASTEXITCODE still comes back intact.
 #
-# npm's codex.ps1 shim does `$input | & node ...`, so node's stderr comes back as
-# a PowerShell error record: routine chatter ("Reading additional input from
-# stdin...", the models-cache warning) got rendered as a red NativeCommandError
-# with a stack-looking header, which buried the one line that matters. Letting
-# cmd do the redirection keeps stderr as plain text, and <NUL closes stdin so
-# codex never blocks waiting on a tty. $LASTEXITCODE still comes back intact.
-$cmdLine = 'codex.cmd exec "{0}" --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -C "{1}" -o "{2}" 1>>"{3}" 2>>"{4}" <NUL' `
-  -f $prompt, $Dir, $Last, $Out, $Err
+# Least privilege: --permission-mode dontAsk denies every tool not listed in
+# --allowedTools, so the agent can run the poster and read files, nothing else
+# (no edits, no other commands). --setting-sources project,local keeps the
+# user-level allow rules out (with them, `npm -v` and friends were allowed),
+# --strict-mcp-config loads no MCP servers (Gmail send etc.), and --tools caps
+# the built-ins. Tested 2026-12-04: npm and file creation denied, read-only
+# git status allowed. Sonnet is plenty for run-and-report.
+# Drop any API key from this process so the run bills the Claude subscription,
+# never paid API credits.
+Remove-Item Env:ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
+$poster = "powershell -ExecutionPolicy Bypass -File post_next.ps1 -Max 1"
+$cmdLine = 'cd /d "{0}" && claude.cmd -p "{1}" --model sonnet --setting-sources project,local --strict-mcp-config --tools Bash,PowerShell,Read --permission-mode dontAsk --allowedTools "Bash({2})" "PowerShell({2})" "Read" --no-session-persistence 1>"{3}" 2>>"{4}" <NUL' `
+  -f $Dir, $prompt, $poster, $Last, $Err
 & cmd /c $cmdLine
 $code = $LASTEXITCODE
-Write-Log ("==== {0} : codex exec end (exit {1}) ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $code)
+if (Test-Path $Last) {
+  Add-Content -Path $Out -Value ("[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), ((Get-Content $Last -Raw) -replace '\s+$', '')) -Encoding utf8
+}
+Write-Log ("==== {0} : claude -p end (exit {1}) ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $code)
 
 $after = Get-PostedCount
 $fail = $false

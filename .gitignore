@@ -46,6 +46,7 @@ _manual/linkedin_page/codex_stderr.txt
 # de-dupe state and stay tracked.
 _manual/linkedin_page/*_log.txt
 _manual/linkedin_page/codex_last_message.txt
+_manual/linkedin_page/agent_*.txt
 # rebuilt every run by article_cdp.py refresh_map() from the profile's /pulse/ links
 _manual/linkedin_page/articles_map.json
 _manual/linkedin_page/.covers/

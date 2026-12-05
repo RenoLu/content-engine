@@ -1,4 +1,4 @@
-# Agent Palisade — LinkedIn page daily post (Codex runbook)
+# Agent Palisade - LinkedIn page daily post (agent runbook, run by Claude Code)
 
 You are running headless, once per day, to publish ONE queued article to the Agent
 Palisade LinkedIn company page. The posting itself is done by a deterministic
